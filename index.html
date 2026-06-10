@@ -252,19 +252,16 @@
     // freshest cardinal heading from tilt (or keyboard), or null for "carry on"
     readSteer() {
       if (this.keyDir) { const k = this.keyDir; this.keyDir = null; return k; }
-      let rx, ry, dead;
-      if (this.accel.received) {
-        // devicemotion stays in the device's natural frame even when the screen
-        // is locked, so rotate the raw vector into the current screen frame
-        // (rotate by -angle) before reading it. At angle 0 this is a no-op and
-        // matches the template's proven portrait behaviour.
-        const a = this.screenAngle() * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
-        rx = this.accel.x * c + this.accel.y * s;
-        ry = -this.accel.x * s + this.accel.y * c;
-        dead = 2.2;
-      } else if (this.tilt.received) {
-        rx = this.tilt.gamma; ry = this.tilt.beta; dead = 12;
-      } else return null;
+      let dx, dy, dead;
+      if (this.accel.received) { dx = this.accel.x; dy = this.accel.y; dead = 2.2; }
+      else if (this.tilt.received) { dx = this.tilt.gamma; dy = this.tilt.beta; dead = 12; }
+      else return null;
+      // devicemotion/orientation stay in the device's natural frame even when the
+      // screen is locked, so rotate the raw vector into the current screen frame.
+      // Angle 0 is the identity, matching the proven portrait behaviour.
+      const a = this.screenAngle() * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+      const rx = dx * c - dy * s;
+      const ry = dx * s + dy * c;
       // tilt the way you want the snek to go (same downhill sign as the ball demo)
       const gx = -rx, gy = ry;
       if (Math.max(Math.abs(gx), Math.abs(gy)) < dead) return null;
