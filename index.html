@@ -193,6 +193,7 @@
     },
 
     placeButton() {
+      if (!this.btnEl) return;        // engine calls resize() before setup() assigns it
       const bw = Math.min(240, W - 64), bh = 52;
       this.btn = { x: (W - bw) / 2, y: H * 0.66, w: bw, h: bh };
       const s = this.btnEl.style, b = this.btn;
