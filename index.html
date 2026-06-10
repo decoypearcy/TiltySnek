@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- viewport-fit=cover lets the canvas reach under notches; no zoom on touch -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Tilty Snek</title>
+  <meta name="theme-color" content="#1a1a1a">
+  <link rel="manifest" href="manifest.webmanifest">
+
+  <!-- iOS: enables Add to Home Screen + chromeless fullscreen launch -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Tilty Snek">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+
+  <style>
+    :root { --sat: env(safe-area-inset-top); }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      height: 100%;
+      background: #1a1a1a;
+      overflow: hidden;
+      overscroll-behavior: none;       /* kill pull-to-refresh / rubber-banding */
+    }
+    body {
+      touch-action: none;              /* we handle all touch ourselves */
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+    }
+    #c {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      height: 100dvh;                  /* correct fullscreen height on mobile */
+      touch-action: none;
+    }
+    /* Real DOM button for the motion-permission grant - iOS only shows the
+       permission prompt from a genuine click, not a canvas pointer event. */
+    #enableBtn {
+      position: fixed;
+      display: none;
+      background: #c9a96e;
+      color: #4a3010;
+      border: none;
+      border-radius: 8px;
+      font: 500 13px system-ui, sans-serif;
+      padding: 0;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <button id="enableBtn">Tap to enable motion</button>
+
+  <script>
+  "use strict";
+
+  /* ============================================================
+     YOUR GAME GOES HERE
+     ------------------------------------------------------------
+     Implement these methods on the Game object. The engine below
+     calls them for you:
+       setup(W, H)              once at start, W/H = screen size in CSS px
+       update(dt)               every frame, dt = seconds since last frame
+       draw(ctx, W, H)          every frame, draw using ctx (in CSS pixels)
+       onPointerDown(x, y, id)  finger/mouse pressed at x,y
+       onPointerMove(x, y, id)  (optional) finger/mouse moved
+       onPointerUp(x, y, id)    (optional) finger/mouse released
+       onTilt(beta, gamma, alpha)  (optional) device tilt in degrees
+       onMotion(ax, ay, az)        (optional) acceleration incl. gravity
+       onResize(W, H)           (optional) screen rotated/resized
+
+     Helpers available:
+       store.get(key, default) / store.set(key, value)
+       Motion.enable()   start tilt/motion sensors. MUST be called from a
+                         tap (user gesture) - iOS requires it for permission.
+       Motion.supported  true if the device exposes orientation events
+       Motion.enabled    true once sensors are running
+       Orientation.lockCurrent()  lock rotation to the current orientation
+                         (enters fullscreen first; call from a tap; Android only)
+
+     The demo below is a TABLET CAPABILITY TEST that exercises multitouch,
+     the accelerometer/tilt sensor, and swipe + pinch gestures. Replace it freely.
+     ============================================================ */
+
+  // ---- Tilty Snek ----------------------------------------------------------
+  // Classic grid snake, steered by tilting the device. The engine below calls
+  // setup / update / draw plus the sensor + pointer callbacks. Palette is the
+  // warm-dark set; the snake moves in the direction you tilt.
+
+  var COL = {
+    bg: "#1a1a1a", surface: "#242424", border: "#363636", borderMid: "#444444",
+    text: "#e8e5e0", textMid: "#a09890", textDim: "#686260",
+    accent: "#c9a96e", accentDim: "#a07840", accentDeep: "#4a3010",
+    accentPale: "#f0e4cc", danger: "#e87060", success: "#6aaa5a"
+  };
+
+  function roundRect(ctx, x, y, w, h, r) {
+    if (r > w / 2) r = w / 2; if (r > h / 2) r = h / 2;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // tiny hex -> rgb lerp for the body gradient
+  function mixHex(a, b, t) {
+    const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16);
+    const ar = pa >> 16, ag = (pa >> 8) & 255, ab = pa & 255;
+    const br = pb >> 16, bg = (pb >> 8) & 255, bb = pb & 255;
+    const r = Math.round(ar + (br - ar) * t);
+    const g = Math.round(ag + (bg - ag) * t);
+    const bl = Math.round(ab + (bb - ab) * t);
+    return "rgb(" + r + "," + g + "," + bl + ")";
+  }
+
+  const Game = {
+    setup() {
+      this.state = "menu";            // menu | playing | over
+      this.won = false;
+      this.accel = { x: 0, y: 0, z: 0, received: false };
+      this.tilt = { beta: 0, gamma: 0, received: false };
+      this.best = parseInt(store.get("tiltysnek.best", "0"), 10) || 0;
+      this.score = 0;
+      this.t = 0;                     // anim clock for menu + orb pulse
+      this.flash = 0;                 // brief crash flash
+      this.keyDir = null;             // desktop keyboard fallback
+
+      // The motion-permission grant and the Play button are the same real DOM
+      // button - iOS only raises the motion prompt from a genuine click.
+      this.btnEl = document.getElementById("enableBtn");
+      this.btnEl.onclick = () => {
+        if (Motion.supported && !Motion.enabled) Motion.enable();
+        this.newGame();
+      };
+
+      // Keyboard fallback so the game is testable on a desktop without tilt.
+      window.addEventListener("keydown", (e) => {
+        const k = e.key;
+        if (k === "ArrowUp" || k === "w" || k === "W") this.keyDir = { x: 0, y: -1 };
+        else if (k === "ArrowDown" || k === "s" || k === "S") this.keyDir = { x: 0, y: 1 };
+        else if (k === "ArrowLeft" || k === "a" || k === "A") this.keyDir = { x: -1, y: 0 };
+        else if (k === "ArrowRight" || k === "d" || k === "D") this.keyDir = { x: 1, y: 0 };
+        else if (k === " " || k === "Enter") {
+          if (this.state !== "playing") {
+            if (Motion.supported && !Motion.enabled) Motion.enable();
+            this.newGame();
+          }
+          return;
+        } else return;
+        e.preventDefault();
+      });
+
+      this.onResize(W, H);
+    },
+
+    onResize() {
+      const v = getComputedStyle(document.documentElement).getPropertyValue("--sat");
+      this.safeTop = parseInt(v, 10) || 0;
+      this.computeGrid();
+      this.placeButton();
+      // Locked to portrait, so a real reflow mid-round is rare; if the grid no
+      // longer fits the snake, fall back to the menu rather than draw garbage.
+      if (this.state === "playing" && this.snake) {
+        for (const s of this.snake) {
+          if (s.x >= this.cols || s.y >= this.rows) { this.state = "menu"; break; }
+        }
+      }
+    },
+
+    computeGrid() {
+      const margin = 14, hud = 54;
+      this.fieldX = margin;
+      this.fieldY = this.safeTop + hud;
+      this.fieldW = W - margin * 2;
+      this.fieldH = H - this.fieldY - margin;
+      const cell = Math.max(16, Math.floor(this.fieldW / 15));   // ~15 cols across
+      this.cell = cell;
+      this.cols = Math.max(6, Math.floor(this.fieldW / cell));
+      this.rows = Math.max(6, Math.floor(this.fieldH / cell));
+      this.gw = this.cols * cell;
+      this.gh = this.rows * cell;
+      this.ox = this.fieldX + Math.floor((this.fieldW - this.gw) / 2);
+      this.oy = this.fieldY + Math.floor((this.fieldH - this.gh) / 2);
+    },
+
+    placeButton() {
+      const bw = Math.min(240, W - 64), bh = 52;
+      this.btn = { x: (W - bw) / 2, y: H * 0.66, w: bw, h: bh };
+      const s = this.btnEl.style, b = this.btn;
+      s.left = b.x + "px"; s.top = b.y + "px";
+      s.width = b.w + "px"; s.height = b.h + "px";
+      s.fontSize = "15px"; s.fontWeight = "600";
+    },
+
+    newGame() {
+      this.computeGrid();
+      const cx = Math.floor(this.cols / 2), cy = Math.floor(this.rows / 2);
+      this.snake = [{ x: cx, y: cy }, { x: cx - 1, y: cy }, { x: cx - 2, y: cy }];
+      this.dir = { x: 1, y: 0 };
+      this.nextDir = { x: 1, y: 0 };
+      this.score = 0;
+      this.step = 0.20;               // seconds per cell - gentle start for kids
+      this.acc = 0;
+      this.won = false;
+      this.flash = 0;
+      this.keyDir = null;
+      this.spawnOrb();
+      this.state = "playing";
+    },
+
+    spawnOrb() {
+      const occ = new Set(this.snake.map((s) => s.x + "," + s.y));
+      const free = [];
+      for (let y = 0; y < this.rows; y++)
+        for (let x = 0; x < this.cols; x++)
+          if (!occ.has(x + "," + y)) free.push({ x, y });
+      if (free.length === 0) { this.won = true; this.endGame(); return; }
+      this.orb = free[(Math.random() * free.length) | 0];
+    },
+
+    endGame() {
+      if (this.score > this.best) {
+        this.best = this.score;
+        store.set("tiltysnek.best", String(this.best));
+      }
+      this.flash = 1;
+      this.state = "over";
+    },
+
+    // freshest cardinal heading from tilt (or keyboard), or null for "carry on"
+    readSteer() {
+      if (this.keyDir) { const k = this.keyDir; this.keyDir = null; return k; }
+      let gx, gy, dead;
+      if (this.accel.received) {
+        // same sign convention as the template's downhill ball: tilt the way you
+        // want the snek to travel.
+        gx = -this.accel.x; gy = this.accel.y; dead = 2.2;
+      } else if (this.tilt.received) {
+        gx = this.tilt.gamma; gy = this.tilt.beta; dead = 12;
+      } else return null;
+      if (Math.max(Math.abs(gx), Math.abs(gy)) < dead) return null;
+      if (Math.abs(gx) > Math.abs(gy)) return { x: gx > 0 ? 1 : -1, y: 0 };
+      return { x: 0, y: gy > 0 ? 1 : -1 };
+    },
+
+    update(dt) {
+      this.t += dt;
+      if (this.flash > 0) this.flash = Math.max(0, this.flash - dt * 2);
+      if (this.state !== "playing") return;
+
+      const want = this.readSteer();
+      if (want && !(want.x === -this.dir.x && want.y === -this.dir.y)) this.nextDir = want;
+
+      this.acc += dt;
+      while (this.acc >= this.step && this.state === "playing") {
+        this.acc -= this.step;
+        this.stepSnake();
+      }
+    },
+
+    stepSnake() {
+      this.dir = this.nextDir;
+      const head = this.snake[0];
+      const nh = { x: head.x + this.dir.x, y: head.y + this.dir.y };
+
+      if (nh.x < 0 || nh.x >= this.cols || nh.y < 0 || nh.y >= this.rows) { this.endGame(); return; }
+
+      const eat = this.orb && nh.x === this.orb.x && nh.y === this.orb.y;
+      const last = this.snake.length - 1;
+      for (let i = 0; i < this.snake.length; i++) {
+        if (i === last && !eat) continue;     // the tail vacates this cell
+        if (this.snake[i].x === nh.x && this.snake[i].y === nh.y) { this.endGame(); return; }
+      }
+
+      this.snake.unshift(nh);
+      if (eat) {
+        this.score++;
+        this.step = Math.max(0.11, this.step - 0.006);   // mild, capped speed-up
+        this.spawnOrb();
+      } else {
+        this.snake.pop();
+      }
+    },
+
+    // ---- sensors ----
+    onMotion(ax, ay, az) { this.accel.x = ax; this.accel.y = ay; this.accel.z = az; this.accel.received = true; },
+    onTilt(beta, gamma) { this.tilt.beta = beta; this.tilt.gamma = gamma; this.tilt.received = true; },
+
+    // a stray tap during a round is harmless; the menus use the DOM button
+    onPointerDown() {},
+
+    // ---- drawing ----
+    draw(ctx, W, H) {
+      ctx.fillStyle = COL.bg; ctx.fillRect(0, 0, W, H);
+      if (this.state === "menu") this.drawMenu(ctx, W, H);
+      else this.drawPlay(ctx, W, H);          // also the frozen backdrop for "over"
+      if (this.state === "over") this.drawOver(ctx, W, H);
+
+      this.btnEl.textContent = this.state === "over" ? "Play again" : "Tap to play";
+      this.btnEl.style.display = (this.state === "playing") ? "none" : "block";
+    },
+
+    cellCx(gx) { return this.ox + gx * this.cell + this.cell / 2; },
+    cellCy(gy) { return this.oy + gy * this.cell + this.cell / 2; },
+
+    drawField(ctx) {
+      roundRect(ctx, this.ox - 6, this.oy - 6, this.gw + 12, this.gh + 12, 14);
+      ctx.fillStyle = COL.surface; ctx.fill();
+      if (this.flash > 0) {
+        ctx.strokeStyle = COL.danger; ctx.lineWidth = 2;
+        ctx.globalAlpha = Math.max(0.4, this.flash); ctx.stroke(); ctx.globalAlpha = 1;
+      } else {
+        ctx.strokeStyle = COL.border; ctx.lineWidth = 0.5; ctx.stroke();
+      }
+    },
+
+    drawOrb(ctx) {
+      if (!this.orb) return;
+      const x = this.cellCx(this.orb.x), y = this.cellCy(this.orb.y);
+      const pulse = 0.5 + 0.5 * Math.sin(this.t * 4), r = this.cell * 0.32;
+      ctx.beginPath(); ctx.arc(x, y, r + 4 + pulse * 3, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(201,169,110,0.18)"; ctx.fill();
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = COL.accent; ctx.fill();
+      ctx.beginPath(); ctx.arc(x - r * 0.3, y - r * 0.3, r * 0.35, 0, Math.PI * 2);
+      ctx.fillStyle = COL.accentPale; ctx.fill();
+    },
+
+    drawSnake(ctx) {
+      const cell = this.cell, pad = Math.max(1, cell * 0.10);
+      const seg = cell - pad * 2, r = Math.min(seg / 2, cell * 0.32);
+      for (let i = this.snake.length - 1; i >= 0; i--) {
+        const s = this.snake[i];
+        const x = this.ox + s.x * cell + pad, y = this.oy + s.y * cell + pad;
+        if (i === 0) ctx.fillStyle = COL.accentPale;
+        else ctx.fillStyle = mixHex(COL.accent, COL.accentDim, (i / this.snake.length) * 0.8);
+        roundRect(ctx, x, y, seg, seg, r); ctx.fill();
+      }
+      this.drawHeadFace(ctx);
+    },
+
+    drawHeadFace(ctx) {
+      const h = this.snake[0], d = this.dir;
+      const cx = this.cellCx(h.x), cy = this.cellCy(h.y);
+      const eye = this.cell * 0.11, off = this.cell * 0.17, fwd = this.cell * 0.12;
+      const px = -d.y, py = d.x;            // perpendicular to travel
+      const ex = cx + d.x * fwd, ey = cy + d.y * fwd;
+      ctx.fillStyle = COL.accentDeep;
+      for (const sgn of [1, -1]) {
+        ctx.beginPath();
+        ctx.arc(ex + px * off * sgn, ey + py * off * sgn, eye, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    },
+
+    drawHud(ctx, W) {
+      ctx.textBaseline = "middle";
+      const y = this.safeTop + 28;
+      ctx.fillStyle = COL.accent; ctx.font = "600 22px system-ui, sans-serif";
+      ctx.textAlign = "left"; ctx.fillText(String(this.score), this.fieldX + 2, y);
+      ctx.fillStyle = COL.textDim; ctx.font = "500 11px system-ui, sans-serif";
+      ctx.fillText("SCORE", this.fieldX + 2, y + 18);
+      ctx.textAlign = "right";
+      ctx.fillStyle = COL.textMid; ctx.font = "500 13px system-ui, sans-serif";
+      ctx.fillText("best  " + this.best, W - this.fieldX - 2, y);
+    },
+
+    drawPlay(ctx, W) {
+      this.drawField(ctx);
+      this.drawOrb(ctx);
+      this.drawSnake(ctx);
+      this.drawHud(ctx, W);
+      if (!this.accel.received && !this.tilt.received && this.score === 0) {
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = COL.textDim; ctx.font = "400 13px system-ui, sans-serif";
+        ctx.fillText("tilt the device to steer", W / 2, this.oy + this.gh + 22);
+      }
+    },
+
+    drawSnakeLogo(ctx, cx, cy, s) {
+      const pts = 60, amp = s * 0.9, top = cy - s, bot = cy + s;
+      ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.strokeStyle = COL.accent; ctx.lineWidth = s * 0.42;
+      ctx.beginPath();
+      for (let i = 0; i <= pts; i++) {
+        const t = i / pts;
+        const x = cx + amp * Math.sin(t * Math.PI * 2);
+        const y = top + t * (bot - top);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.fillStyle = COL.accentPale;
+      ctx.beginPath(); ctx.arc(cx, top, s * 0.3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = COL.accentDeep;
+      ctx.beginPath(); ctx.arc(cx - s * 0.1, top - s * 0.05, s * 0.07, 0, Math.PI * 2); ctx.fill();
+    },
+
+    drawMenu(ctx, W, H) {
+      const cx = W / 2;
+      this.drawSnakeLogo(ctx, cx, H * 0.30, Math.min(W, H) * 0.06);
+      ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+      ctx.fillStyle = COL.text; ctx.font = "600 34px system-ui, sans-serif";
+      ctx.fillText("Tilty Snek", cx, H * 0.46);
+      ctx.fillStyle = COL.textMid; ctx.font = "400 14px system-ui, sans-serif";
+      ctx.fillText("Tilt to steer. Eat the orbs.", cx, H * 0.52);
+      ctx.fillText("Don't hit the walls or yourself.", cx, H * 0.56);
+      ctx.fillStyle = COL.textDim; ctx.font = "500 12px system-ui, sans-serif";
+      ctx.fillText("BEST  " + this.best, cx, H * 0.61);
+    },
+
+    drawOver(ctx, W, H) {
+      ctx.fillStyle = "rgba(26,26,26,0.82)"; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = "center";
+      ctx.fillStyle = this.won ? COL.success : COL.accent;
+      ctx.font = "600 30px system-ui, sans-serif";
+      ctx.fillText(this.won ? "You filled it!" : "Game over", W / 2, H * 0.36);
+      ctx.fillStyle = COL.text; ctx.font = "400 17px system-ui, sans-serif";
+      ctx.fillText("Score  " + this.score, W / 2, H * 0.44);
+      ctx.fillStyle = COL.textMid; ctx.font = "400 14px system-ui, sans-serif";
+      ctx.fillText(this.score >= this.best ? "New best!" : "Best  " + this.best, W / 2, H * 0.49);
+    }
+  };
+
+  /* ============================================================
+     ENGINE PLUMBING  -  you normally don't need to touch below.
+     Handles: hi-dpi canvas, resize/rotate, the frame loop,
+     touch/mouse input, pause-on-background, save/load, install.
+     ============================================================ */
+
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  let W = 0, H = 0, DPR = 1;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    W = canvas.clientWidth;
+    H = canvas.clientHeight;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);   // draw in CSS pixels, render crisp
+    if (Game.onResize) Game.onResize(W, H);
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", () => setTimeout(resize, 120));
+
+  function toCanvas(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const p = toCanvas(e);
+    if (Game.onPointerDown) Game.onPointerDown(p.x, p.y, e.pointerId);
+  }, { passive: false });
+  canvas.addEventListener("pointermove", (e) => {
+    const p = toCanvas(e);
+    if (Game.onPointerMove) Game.onPointerMove(p.x, p.y, e.pointerId);
+  }, { passive: false });
+  canvas.addEventListener("pointerup", (e) => {
+    const p = toCanvas(e);
+    if (Game.onPointerUp) Game.onPointerUp(p.x, p.y, e.pointerId);
+  }, { passive: false });
+  // pointercancel fires when the system seizes the gesture (e.g. Android's
+  // edge-swipe back). Without handling it the finger lingers as a phantom touch.
+  canvas.addEventListener("pointercancel", (e) => {
+    if (Game.onPointerCancel) Game.onPointerCancel(e.pointerId);
+  }, { passive: false });
+
+  // Block iOS pinch-zoom / double-tap-zoom that would fight game input
+  document.addEventListener("gesturestart", (e) => e.preventDefault());
+  document.addEventListener("dblclick", (e) => e.preventDefault());
+
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  };
+
+  // Accelerometer / device-orientation helper + diagnostics.
+  // Call Motion.enable() from a tap - iOS 13+ only grants permission from a
+  // user gesture, and sensors only return data over HTTPS (or localhost).
+  const Motion = {
+    supported: typeof DeviceOrientationEvent !== "undefined",
+    secure: window.isSecureContext,
+    fileOrigin: location.protocol === "file:",
+    enabled: false,
+    motionEvents: 0,        // how many devicemotion events have arrived
+    orientEvents: 0,        // how many deviceorientation events have arrived
+    hasMotionData: false,   // true once a non-null acceleration value is seen
+    hasOrientData: false,   // true once a non-null tilt angle is seen
+    permState: null,        // Permissions API result: granted / denied / prompt
+    error: null,            // permission denial / exception message, if any
+    inIframe: (function () { try { return window.top !== window.self; } catch (e) { return true; } })(),
+    webview: /\bwv\b/.test(navigator.userAgent) || /; wv[);]/.test(navigator.userAgent),
+    enable() {
+      if (this.enabled) return;
+      const start = () => {
+        window.addEventListener("deviceorientation", (e) => {
+          this.orientEvents++;
+          if (e.beta != null || e.gamma != null) {        // real data, not nulls
+            this.hasOrientData = true;
+            if (Game.onTilt) Game.onTilt(e.beta || 0, e.gamma || 0, e.alpha || 0);
+          }
+        });
+        window.addEventListener("devicemotion", (e) => {
+          this.motionEvents++;
+          const a = e.accelerationIncludingGravity;
+          if (a && (a.x != null || a.y != null || a.z != null)) {
+            this.hasMotionData = true;
+            if (Game.onMotion) Game.onMotion(a.x || 0, a.y || 0, a.z || 0);
+          }
+        });
+
+        // Read the actual permission state (Chrome): granted / denied / prompt
+        if (navigator.permissions && navigator.permissions.query) {
+          navigator.permissions.query({ name: "accelerometer" })
+            .then((p) => { this.permState = p.state; p.onchange = () => { this.permState = p.state; }; })
+            .catch(() => {});
+        }
+
+        // Generic Sensor API: streams where devicemotion is flaky and, crucially,
+        // emits an error with the real reason (NotReadableError = OS sensors off,
+        // NotAllowedError = permission/policy blocked).
+        if ("Accelerometer" in window) {
+          try {
+            const acl = new Accelerometer({ frequency: 60 });
+            acl.addEventListener("reading", () => {
+              this.motionEvents++; this.hasMotionData = true;
+              if (Game.onMotion) Game.onMotion(acl.x, acl.y, acl.z);
+            });
+            acl.addEventListener("error", (ev) => {
+              this.error = "sensor: " + ((ev.error && ev.error.name) || "error");
+            });
+            acl.start();
+          } catch (err) {
+            this.error = "sensor: " + (err.name || err.message);
+          }
+        }
+
+        this.enabled = true;
+      };
+      const DM = window.DeviceMotionEvent, DO = window.DeviceOrientationEvent;
+      const needsPrompt = (DM && typeof DM.requestPermission === "function") ||
+                          (DO && typeof DO.requestPermission === "function");
+      if (needsPrompt) {                                  // iOS path
+        const reqs = [];
+        if (DM && DM.requestPermission) reqs.push(DM.requestPermission().catch(() => "error"));
+        if (DO && DO.requestPermission) reqs.push(DO.requestPermission().catch(() => "error"));
+        Promise.all(reqs)
+          .then((rs) => {
+            if (rs.indexOf("granted") !== -1) start();    // any grant is enough
+            else this.error = "permission: " + rs.join("/");
+          })
+          .catch((err) => { this.error = String(err && err.message || err); });
+      } else {                                            // Android / desktop
+        start();
+      }
+    }
+  };
+
+  // Orientation lock. The Screen Orientation API only permits locking while
+  // fullscreen or installed as a PWA, so we briefly enter fullscreen first.
+  // Call from a tap (user gesture). iOS Safari does not support this.
+  const Orientation = {
+    lockCurrent() {
+      const so = screen.orientation;
+      if (!so || !so.lock) return;
+      const mode = so.type || "portrait-primary";   // lock to whatever it is now
+      const el = document.documentElement;
+      const tryLock = () => { try { so.lock(mode).catch(() => {}); } catch (e) {} };
+      if (!document.fullscreenElement && el.requestFullscreen) {
+        el.requestFullscreen().then(tryLock).catch(tryLock);
+      } else {
+        tryLock();
+      }
+    }
+  };
+
+  let last = 0, paused = false;
+  function frame(t) {
+    if (!last) last = t;
+    let dt = (t - last) / 1000;
+    last = t;
+    if (dt > 0.1) dt = 0.1;                    // clamp big jumps after backgrounding
+    if (!paused) {
+      if (Game.update) Game.update(dt);
+      if (Game.draw) Game.draw(ctx, W, H);
+    }
+    requestAnimationFrame(frame);
+  }
+  document.addEventListener("visibilitychange", () => {
+    paused = document.hidden;
+    last = 0;
+    if (document.hidden && Game.onHide) Game.onHide();   // drop stale touches/gestures
+  });
+
+  resize();
+  if (Game.setup) Game.setup(W, H);
+  requestAnimationFrame(frame);
+
+  // Service worker = installable on Android + offline play
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  }
+  </script>
+</body>
+</html>
