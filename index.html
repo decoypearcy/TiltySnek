@@ -167,7 +167,7 @@
       this.safeTop = parseInt(v, 10) || 0;
       this.computeGrid();
       this.placeButton();
-      // Locked to portrait, so a real reflow mid-round is rare; if the grid no
+      // Locked to landscape, so a real reflow mid-round is rare; if the grid no
       // longer fits the snake, fall back to the menu rather than draw garbage.
       if (this.state === "playing" && this.snake) {
         for (const s of this.snake) {
@@ -177,12 +177,15 @@
     },
 
     computeGrid() {
-      const margin = 14, hud = 54;
+      const margin = 12, hud = 44;
       this.fieldX = margin;
       this.fieldY = this.safeTop + hud;
       this.fieldW = W - margin * 2;
       this.fieldH = H - this.fieldY - margin;
-      const cell = Math.max(16, Math.floor(this.fieldW / 15));   // ~15 cols across
+      // ~11 cells along the SHORT side keeps a sensible board in landscape
+      // (wide) and portrait alike; the long side just gets more columns/rows.
+      const short = Math.min(this.fieldW, this.fieldH);
+      const cell = Math.max(16, Math.floor(short / 11));
       this.cell = cell;
       this.cols = Math.max(6, Math.floor(this.fieldW / cell));
       this.rows = Math.max(6, Math.floor(this.fieldH / cell));
@@ -237,17 +240,33 @@
       this.state = "over";
     },
 
+    // current screen rotation in degrees (0/90/180/270), adapting to whichever
+    // way the device is held even though the manifest locks to landscape.
+    screenAngle() {
+      if (screen.orientation && typeof screen.orientation.angle === "number") return screen.orientation.angle;
+      const o = window.orientation;            // older iOS: -90/0/90/180
+      if (typeof o === "number") return ((o % 360) + 360) % 360;
+      return 0;
+    },
+
     // freshest cardinal heading from tilt (or keyboard), or null for "carry on"
     readSteer() {
       if (this.keyDir) { const k = this.keyDir; this.keyDir = null; return k; }
-      let gx, gy, dead;
+      let rx, ry, dead;
       if (this.accel.received) {
-        // same sign convention as the template's downhill ball: tilt the way you
-        // want the snek to travel.
-        gx = -this.accel.x; gy = this.accel.y; dead = 2.2;
+        // devicemotion stays in the device's natural frame even when the screen
+        // is locked, so rotate the raw vector into the current screen frame
+        // (rotate by -angle) before reading it. At angle 0 this is a no-op and
+        // matches the template's proven portrait behaviour.
+        const a = this.screenAngle() * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+        rx = this.accel.x * c + this.accel.y * s;
+        ry = -this.accel.x * s + this.accel.y * c;
+        dead = 2.2;
       } else if (this.tilt.received) {
-        gx = this.tilt.gamma; gy = this.tilt.beta; dead = 12;
+        rx = this.tilt.gamma; ry = this.tilt.beta; dead = 12;
       } else return null;
+      // tilt the way you want the snek to go (same downhill sign as the ball demo)
+      const gx = -rx, gy = ry;
       if (Math.max(Math.abs(gx), Math.abs(gy)) < dead) return null;
       if (Math.abs(gx) > Math.abs(gy)) return { x: gx > 0 ? 1 : -1, y: 0 };
       return { x: 0, y: gy > 0 ? 1 : -1 };
@@ -336,22 +355,49 @@
       ctx.fillStyle = COL.accentPale; ctx.fill();
     },
 
+    // Smooth glide: the grid logic is unchanged, but between steps every segment
+    // is interpolated toward the cell it is moving into. f = progress to next step.
+    renderCells() {
+      const S = this.snake, len = S.length;
+      const dir = this.nextDir || this.dir;
+      const out = [];
+      if (this.state !== "playing") {                 // frozen on menu / game over
+        for (let i = 0; i < len; i++) out.push({ x: S[i].x, y: S[i].y });
+        return out;
+      }
+      const f = Math.min(1, this.acc / this.step);
+      const nhead = { x: S[0].x + dir.x, y: S[0].y + dir.y };
+      const eat = this.orb && nhead.x === this.orb.x && nhead.y === this.orb.y;
+      if (eat) {
+        // a fresh head grows out of the front; the body holds still this step
+        out.push({ x: S[0].x + dir.x * f, y: S[0].y + dir.y * f });
+        for (let i = 0; i < len; i++) out.push({ x: S[i].x, y: S[i].y });
+      } else {
+        // head slides into the next cell; each segment follows the one ahead of it
+        out.push({ x: S[0].x + (nhead.x - S[0].x) * f, y: S[0].y + (nhead.y - S[0].y) * f });
+        for (let i = 1; i < len; i++)
+          out.push({ x: S[i].x + (S[i - 1].x - S[i].x) * f, y: S[i].y + (S[i - 1].y - S[i].y) * f });
+      }
+      return out;
+    },
+
     drawSnake(ctx) {
       const cell = this.cell, pad = Math.max(1, cell * 0.10);
       const seg = cell - pad * 2, r = Math.min(seg / 2, cell * 0.32);
-      for (let i = this.snake.length - 1; i >= 0; i--) {
-        const s = this.snake[i];
+      const cells = this.renderCells(), n = cells.length;
+      for (let i = n - 1; i >= 0; i--) {
+        const s = cells[i];
         const x = this.ox + s.x * cell + pad, y = this.oy + s.y * cell + pad;
         if (i === 0) ctx.fillStyle = COL.accentPale;
-        else ctx.fillStyle = mixHex(COL.accent, COL.accentDim, (i / this.snake.length) * 0.8);
+        else ctx.fillStyle = mixHex(COL.accent, COL.accentDim, (i / n) * 0.8);
         roundRect(ctx, x, y, seg, seg, r); ctx.fill();
       }
-      this.drawHeadFace(ctx);
+      this.drawHeadFace(ctx, cells[0]);
     },
 
-    drawHeadFace(ctx) {
-      const h = this.snake[0], d = this.dir;
-      const cx = this.cellCx(h.x), cy = this.cellCy(h.y);
+    drawHeadFace(ctx, head) {
+      const d = this.nextDir || this.dir;
+      const cx = this.ox + (head.x + 0.5) * this.cell, cy = this.oy + (head.y + 0.5) * this.cell;
       const eye = this.cell * 0.11, off = this.cell * 0.17, fwd = this.cell * 0.12;
       const px = -d.y, py = d.x;            // perpendicular to travel
       const ex = cx + d.x * fwd, ey = cy + d.y * fwd;
@@ -383,7 +429,7 @@
       if (!this.accel.received && !this.tilt.received && this.score === 0) {
         ctx.textAlign = "center"; ctx.textBaseline = "middle";
         ctx.fillStyle = COL.textDim; ctx.font = "400 13px system-ui, sans-serif";
-        ctx.fillText("tilt the device to steer", W / 2, this.oy + this.gh + 22);
+        ctx.fillText("tilt the device to steer", W / 2, this.oy + this.gh - 16);
       }
     },
 
